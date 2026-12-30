@@ -1,4 +1,4 @@
-mod http;
+mod client;
 mod ppv2;
 mod script;
 mod tls;
@@ -6,10 +6,14 @@ mod tls;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use clap::Parser;
-use http::{Request, Response};
+use bytes::Bytes;
+use client::{ConnectIp, Request, RequestTarget, Response};
 use ppv2::{Header, Tlv};
-use std::io::{BufReader, IsTerminal, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{IsTerminal, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -86,7 +90,7 @@ struct Cli {
         visible_aliases = ["connect-via-ip", "custom-ip-connection"],
         help_heading = "Connection"
     )]
-    connect_ip: Option<http::ConnectIp>,
+    connect_ip: Option<ConnectIp>,
     /// Override the TLS SNI / verification name.
     #[arg(long, help_heading = "Connection")]
     sni: Option<String>,
@@ -96,7 +100,7 @@ struct Cli {
     /// Additional CA bundle (PEM) trusted on top of the OS store.
     #[arg(long, value_name = "FILE", help_heading = "Connection")]
     cacert: Option<PathBuf>,
-    /// Connect / read timeout in seconds.
+    /// Timeout in seconds for the whole exchange (connect, PROXY, TLS, request and response).
     #[arg(long, default_value_t = 30, help_heading = "Connection")]
     timeout: u64,
 
@@ -179,13 +183,29 @@ fn read_data(d: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn parse_header(h: &str) -> Result<(String, String)> {
-    let (k, v) = h.split_once(':').with_context(|| format!("invalid header '{h}', expected 'Name: value'"))?;
-    let k = k.trim();
-    if k.is_empty() {
-        bail!("invalid header '{h}': empty name");
+/// curl semantics for `-H`: the first `-H Name: v` replaces a default, later ones with the
+/// same name add more values, and `-H 'Name:'` removes the header.
+fn apply_cli_headers(map: &mut http::HeaderMap, headers: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for h in headers {
+        let (k, v) = h.split_once(':').with_context(|| format!("invalid header '{h}', expected 'Name: value'"))?;
+        if k.trim().is_empty() {
+            bail!("invalid header '{h}': empty name");
+        }
+        let name = client::header_name(k)?;
+        let v = v.trim();
+        if v.is_empty() {
+            map.remove(&name);
+            continue;
+        }
+        let value = client::header_value(k, v)?;
+        if seen.insert(name.clone()) {
+            map.insert(name, value);
+        } else {
+            map.append(name, value);
+        }
     }
-    Ok((k.to_string(), v.trim().to_string()))
+    Ok(())
 }
 
 /// Everything that happened, rendered as text or JSON at the end.
@@ -196,7 +216,7 @@ struct Transcript {
     ppv2: Option<(Header, Vec<u8>)>,
     tls: Option<serde_json::Value>,
     request_head: Option<Vec<u8>>,
-    request_body: Vec<u8>,
+    request_body: Bytes,
     response: Option<Response>,
     elapsed_ms: Option<u128>,
     error: Option<String>,
@@ -271,16 +291,19 @@ impl Transcript {
             }
         }
         if let Some(r) = &self.response {
-            for i in &r.interim {
-                writeln!(out, "< {i}")?;
+            for i in client::interim(r) {
+                writeln!(out, "< {:?} {} {}", i.version(), i.status().as_u16(), i.status().canonical_reason().unwrap_or(""))?;
+                for (k, v) in i.headers() {
+                    writeln!(out, "< {k}: {}", String::from_utf8_lossy(v.as_bytes()))?;
+                }
             }
-            writeln!(out, "< {} {} {}", r.version, r.status, r.reason)?;
-            for (k, v) in &r.headers {
-                writeln!(out, "< {k}: {v}")?;
+            writeln!(out, "< {:?} {} {}", r.version(), r.status().as_u16(), client::reason(r))?;
+            for (k, v) in r.headers() {
+                writeln!(out, "< {k}: {}", String::from_utf8_lossy(v.as_bytes()))?;
             }
             writeln!(out, "<")?;
             if body_to_stdout {
-                writeln!(out, "{}", body_text(&r.body))?;
+                writeln!(out, "{}", body_text(r.body()))?;
             }
         }
         if let Some(ms) = self.elapsed_ms {
@@ -316,10 +339,10 @@ impl Transcript {
         });
         let response = self.response.as_ref().map(|r| {
             serde_json::json!({
-                "version": r.version, "status": r.status, "reason": r.reason,
-                "interim": r.interim,
-                "headers": r.headers.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
-                "body": body_json(&r.body),
+                "version": format!("{:?}", r.version()), "status": r.status().as_u16(), "reason": client::reason(r),
+                "interim": client::interim(r).iter().map(|i| i.status().as_u16()).collect::<Vec<_>>(),
+                "headers": r.headers().iter().map(|(k, v)| serde_json::json!([k.as_str(), String::from_utf8_lossy(v.as_bytes())])).collect::<Vec<_>>(),
+                "body": body_json(r.body()),
             })
         });
         serde_json::json!({
@@ -335,7 +358,8 @@ impl Transcript {
     }
 }
 
-fn connect(addr_spec: &str, port: u16, timeout: Duration) -> Result<(TcpStream, SocketAddr)> {
+/// Resolve (only for host names) and connect, trying each address in turn.
+async fn connect(addr_spec: &str, port: u16) -> Result<(TcpStream, SocketAddr)> {
     // Accept "host:port", "[v6]:port", or a bare host / IP (then the URL port is used).
     let spec = if addr_spec.parse::<SocketAddr>().is_ok() || addr_spec.rsplit_once(':').is_some_and(|(h, p)| {
         p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']'))
@@ -346,10 +370,10 @@ fn connect(addr_spec: &str, port: u16, timeout: Duration) -> Result<(TcpStream, 
     } else {
         format!("{addr_spec}:{port}")
     };
-    let addrs: Vec<SocketAddr> = spec.to_socket_addrs().with_context(|| format!("resolving {spec}"))?.collect();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&spec).await.with_context(|| format!("resolving {spec}"))?.collect();
     let mut last = None;
     for a in &addrs {
-        match TcpStream::connect_timeout(a, timeout) {
+        match TcpStream::connect(a).await {
             Ok(s) => return Ok((s, *a)),
             Err(e) => last = Some(e),
         }
@@ -373,7 +397,7 @@ fn run(cli: &Cli, tr: &mut Transcript) -> Result<()> {
         },
         None => bail!("no URL given (pass one, or use -i on a terminal)"),
     };
-    let url = http::parse_url(&raw_url)?;
+    let uri = client::parse_uri(&raw_url)?;
 
     // ---- PROXY v2 fields ----
     let ask = |v: Option<IpAddr>, l: &str| -> Result<Option<IpAddr>> {
@@ -397,18 +421,22 @@ fn run(cli: &Cli, tr: &mut Transcript) -> Result<()> {
         crc32c: cli.crc32c,
     };
 
-    // ---- HTTP request ----
-    let mut headers: Vec<(String, String)> = cli.headers.iter().map(|h| parse_header(h)).collect::<Result<_>>()?;
+    // ---- HTTP request (http::Request is the model end to end) ----
     let (body, content_type) = build_body(cli)?;
-    if let Some(ct) = content_type
-        && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-    {
-        headers.push(("Content-Type".into(), ct.into()));
-    }
     let has_body = cli.data.is_some() || cli.data_hex.is_some() || cli.data_json.is_some() || !cli.form.is_empty();
-    let method = cli.method.clone().unwrap_or_else(|| if has_body { "POST".into() } else { "GET".into() });
-    http::validate_method(&method)?;
-    let req = Request { method, url, target: cli.request_target.clone(), headers, body, connect_ip: cli.connect_ip };
+    let method = cli.method.as_deref().unwrap_or(if has_body { "POST" } else { "GET" });
+    let mut req = http::Request::builder().method(client::parse_method(method)?).uri(uri).body(Bytes::from(body))?;
+    client::apply_default_headers(req.headers_mut());
+    apply_cli_headers(req.headers_mut(), &cli.headers)?;
+    if let Some(ct) = content_type {
+        req.headers_mut().entry(http::header::CONTENT_TYPE).or_insert(http::HeaderValue::from_static(ct));
+    }
+    if let Some(t) = &cli.request_target {
+        req.extensions_mut().insert(RequestTarget(t.clone()));
+    }
+    if let Some(c) = cli.connect_ip {
+        req.extensions_mut().insert(c);
+    }
 
     let mut send = |h: Header, r: Request| send(cli, tr, h, r).map(Some);
 
@@ -447,7 +475,7 @@ fn build_body(cli: &Cli) -> Result<(Vec<u8>, Option<&'static str>)> {
         return Ok((raw, Some("application/json")));
     }
     if !cli.form.is_empty() {
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        let mut ser = form_urlencoded::Serializer::new(String::new());
         for f in &cli.form {
             let (k, v) = f.split_once('=').with_context(|| format!("invalid --form '{f}', expected KEY=VALUE"))?;
             ser.append_pair(k, v);
@@ -457,54 +485,60 @@ fn build_body(cli: &Cli) -> Result<(Vec<u8>, Option<&'static str>)> {
     Ok((Vec::new(), None))
 }
 
-/// Connect, send the PROXY v2 header, (TLS), send the request and read the response.
+/// Connect, send the PROXY v2 header, (TLS), then run the HTTP exchange with hyper.
 fn send(cli: &Cli, tr: &mut Transcript, header: Header, req: Request) -> Result<Response> {
-    let timeout = Duration::from_secs(cli.timeout.max(1));
-    let host = req.host();
-    let port = req.port();
+    let secs = cli.timeout.max(1);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting tokio runtime")?;
+    rt.block_on(async {
+        match tokio::time::timeout(Duration::from_secs(secs), send_async(cli, tr, header, req)).await {
+            Ok(r) => r,
+            Err(_) => bail!("timed out after {secs}s"),
+        }
+    })
+}
+
+async fn send_async(cli: &Cli, tr: &mut Transcript, header: Header, req: Request) -> Result<Response> {
+    let host = client::host(req.uri());
+    let port = client::port(req.uri());
+    let connect_ip = req.extensions().get::<ConnectIp>().copied();
     let started = Instant::now();
-    let (target, (mut sock, peer)) = if let Some(c) = req.connect_ip {
+    let (target, (mut sock, peer)) = if let Some(c) = connect_ip {
         // Direct IP: no name resolution at all.
         let addr = c.addr(port);
-        let sock = TcpStream::connect_timeout(&addr, timeout).with_context(|| format!("connecting to {addr} (--connect-ip)"))?;
+        let sock = TcpStream::connect(addr).await.with_context(|| format!("connecting to {addr} (--connect-ip)"))?;
         (format!("{addr} (direct IP, DNS skipped)"), (sock, addr))
     } else {
         let target = cli.connect_to.clone().unwrap_or_else(|| {
             if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
         });
-        let c = connect(&target, port, timeout)?;
+        let c = connect(&target, port).await?;
         (target, c)
     };
-    sock.set_read_timeout(Some(timeout))?;
-    sock.set_write_timeout(Some(timeout))?;
     sock.set_nodelay(true)?;
     tr.peer = Some(peer);
-    tr.connect = Some(if req.connect_ip.is_some() {
-        format!("Connected to {target} for {}", req.url)
+    tr.connect = Some(if connect_ip.is_some() {
+        format!("Connected to {target} for {}", req.uri())
     } else {
-        format!("Connected to {target} ({peer}) for {}", req.url)
+        format!("Connected to {target} ({peer}) for {}", req.uri())
     });
 
+    // PROXY v2 goes out as raw bytes before anything else on the connection.
     if !cli.no_proxy_header {
         let raw = header.encode()?;
-        sock.write_all(&raw).context("sending PROXY v2 header")?;
+        sock.write_all(&raw).await.context("sending PROXY v2 header")?;
         tr.ppv2 = Some((header, raw));
     }
+    tr.request_body = req.body().clone();
 
-    tr.request_head = Some(req.head_bytes());
-    tr.request_body = req.body.clone();
-
-    let resp = if req.is_https() {
+    let (resp, head) = if client::is_https(req.uri()) {
         let cfg = tls::client_config(&tls::TlsOptions {
             insecure: cli.insecure,
             cacert: cli.cacert.as_deref(),
             alpn_h1: true,
         })?;
         let name = tls::server_name(&host, cli.sni.as_deref())?;
-        let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(cfg), name).context("creating TLS session")?;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut sock).context("TLS handshake failed")?;
-        }
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, sock).await.context("TLS handshake failed")?;
+        let (_, conn) = stream.get_ref();
         tr.tls = Some(serde_json::json!({
             "version": conn.protocol_version().map(|v| format!("{v:?}")),
             "cipher": conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite())),
@@ -512,13 +546,11 @@ fn send(cli: &Cli, tr: &mut Transcript, header: Header, req: Request) -> Result<
             "peer_certificates": conn.peer_certificates().map(|c| c.len()).unwrap_or(0),
             "verified": !cli.insecure,
         }));
-        let mut stream = rustls::StreamOwned::new(conn, sock);
-        http::send_request(&mut stream, &req).context("sending HTTP request")?;
-        http::read_response(&mut BufReader::new(stream), &req.method)?
+        client::exchange(stream, &req).await?
     } else {
-        http::send_request(&mut sock, &req).context("sending HTTP request")?;
-        http::read_response(&mut BufReader::new(sock), &req.method)?
+        client::exchange(sock, &req).await?
     };
+    tr.request_head = Some(head);
     tr.elapsed_ms = Some(started.elapsed().as_millis());
     tr.response = Some(resp.clone());
     Ok(resp)
@@ -537,7 +569,7 @@ fn main() {
 
     // Body to file?
     if let (Some(path), Some(r)) = (&cli.output, &tr.response)
-        && let Err(e) = std::fs::write(path, &r.body) {
+        && let Err(e) = std::fs::write(path, r.body()) {
             eprintln!("error: writing {}: {e}", path.display());
             exit = 1;
         }
@@ -550,7 +582,7 @@ fn main() {
         let _ = writeln!(out);
     } else if cli.body_only {
         if let (Some(r), true) = (&tr.response, body_to_stdout) {
-            let _ = out.write_all(&r.body);
+            let _ = out.write_all(r.body());
         }
     } else {
         let _ = tr.render_text(&mut out, cli.verbose, body_to_stdout);

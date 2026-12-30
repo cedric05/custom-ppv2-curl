@@ -1,7 +1,7 @@
 # ppcurl — curl with custom PROXY protocol v2 headers
 
 `ppcurl` opens a TCP connection, sends a **PROXY protocol v2** header that you fully control
-(addresses, ports, command, arbitrary TLVs, optional CRC32C), then speaks HTTP/1.1 or HTTPS
+(addresses, ports, command, arbitrary TLVs, optional CRC32C), then speaks HTTP/1.1 (via [hyper](https://hyper.rs)) or HTTPS (rustls)
 over the same connection and shows you everything that went over the wire.
 
 - Source / destination IP and port: from flags, interactive prompts, or random.
@@ -107,7 +107,7 @@ ppcurl http://lb:8080 --json | jq .response.status
 | `--sni NAME` | TLS server name override |
 | `-k, --insecure` | skip certificate verification |
 | `--cacert FILE` | extra PEM CA(s) trusted in addition to the OS store |
-| `--timeout SECS` | connect/read/write timeout (default 30) |
+| `--timeout SECS` | timeout for the whole exchange: connect, PROXY, TLS, request, response (default 30) |
 
 | Output | |
 |---|---|
@@ -136,13 +136,15 @@ ppv2    = {"command": "PROXY" | "LOCAL", "src_ip": "…", "src_port": 1234,
            "tlvs": [{"type": 0xE0 | "authority", "value": str | bytes | [ints]}]}
 request = {"method": "GET", "url": "http://…", "target": None,
            "connect_ip": None | "10.0.0.5" | "10.0.0.5:8443" | "[::1]:443",  # direct dial, no DNS
-           "headers": {"Name": "value" | ["v1", "v2"]},   # list = header sent repeatedly
+           "headers": {"name": "value" | ["v1", "v2"]},   # lowercase names; list = repeated header
            "body": str | bytes | [ints] | None}
 args    = {"key": "value"}                                  # from --script-arg key=value
 ```
 
 Changing `request["url"]` changes the host, port and http/https used for the connection.
-A header with value `""` removes it (including the defaults).
+To drop a header (including the defaults), delete its key or call `remove_header(name)`.
+`request` is converted straight to and from an `http::Request` (the type hyper sends), so
+the CLI, scripts and the wire share one model.
 
 Define `def on_response(resp)` to run code after the response arrives (`fail()` there makes
 ppcurl exit non-zero, handy for assertions):

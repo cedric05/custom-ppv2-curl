@@ -7,7 +7,9 @@
 //! plus helper functions (see PRELUDE and `helpers` below). If the script defines
 //! `def on_response(resp)`, it is called with the response after it arrives.
 
-use crate::http::{Request, Response, parse_url, validate_method};
+use crate::client::{self, ConnectIp, Request, RequestTarget, Response};
+use bytes::Bytes;
+use http::HeaderMap;
 use crate::ppv2::{self, Header, Tlv};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -38,21 +40,20 @@ def set_header(name, value):
 def add_header(name, value):
     """Add a header without removing existing ones with the same name."""
     h = request["headers"]
-    if name in h and h[name] != "":
+    if name in h:
         cur = h[name]
         h[name] = (cur if type(cur) == "list" else [cur]) + [value]
     else:
         h[name] = value
 
 def remove_header(name):
-    """Remove a header, including defaults like User-Agent/Accept (sent as an empty override)."""
+    """Remove a header, including defaults like User-Agent / Accept."""
     _drop_header(name)
-    request["headers"][name] = ""
 
 def get_header(name, default = None):
     lname = name.lower()
     for k, v in request["headers"].items():
-        if k.lower() == lname and v != "":
+        if k.lower() == lname:
             return v
     return default
 
@@ -230,11 +231,11 @@ fn helpers(builder: &mut GlobalsBuilder) {
     }
     /// Percent-encode a string for use in a URL query or form.
     fn url_encode(s: &str) -> anyhow::Result<String> {
-        Ok(url::form_urlencoded::byte_serialize(s.as_bytes()).collect())
+        Ok(form_urlencoded::byte_serialize(s.as_bytes()).collect())
     }
     /// dict or list of (key, value) pairs -> "a=1&b=x+y"
     fn form_encode<'v>(fields: Value<'v>) -> anyhow::Result<String> {
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        let mut ser = form_urlencoded::Serializer::new(String::new());
         if let Some(d) = DictRef::from_value(fields) {
             for (k, v) in d.iter() {
                 ser.append_pair(&value_to_string(k), &value_to_string(v));
@@ -307,32 +308,46 @@ fn header_to_value<'v>(heap: Heap<'v>, h: &Header) -> Value<'v> {
     ]))
 }
 
-fn request_to_value<'v>(heap: Heap<'v>, r: &Request) -> Value<'v> {
-    let headers: Vec<(&str, Value<'v>)> = r.headers.iter().map(|(k, v)| (k.as_str(), heap.alloc(v.as_str()))).collect();
-    let body = match std::str::from_utf8(&r.body) {
+/// HeaderMap -> {name: value}; repeated headers become a list. Names are lowercase (as stored by `http`).
+fn headers_to_value<'v>(heap: Heap<'v>, h: &HeaderMap) -> Value<'v> {
+    let items: Vec<(&str, Value<'v>)> = h
+        .keys()
+        .map(|k| {
+            let vals: Vec<String> = h.get_all(k).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
+            let v = if vals.len() == 1 { heap.alloc(vals[0].as_str()) } else { heap.alloc(AllocList(vals)) };
+            (k.as_str(), v)
+        })
+        .collect();
+    heap.alloc(AllocDict(items))
+}
+
+fn bytes_to_value<'v>(heap: Heap<'v>, b: &[u8]) -> Value<'v> {
+    match std::str::from_utf8(b) {
         Ok(s) => heap.alloc(s),
-        Err(_) => heap.alloc(r.body.clone()),
-    };
+        Err(_) => heap.alloc(b.to_vec()),
+    }
+}
+
+fn request_to_value<'v>(heap: Heap<'v>, r: &Request) -> Value<'v> {
+    let ext = r.extensions();
     heap.alloc(AllocDict([
-        ("method", heap.alloc(r.method.as_str())),
-        ("url", heap.alloc(r.url.as_str())),
-        ("target", r.target.as_deref().map_or(Value::new_none(), |t| heap.alloc(t))),
-        ("connect_ip", r.connect_ip.map_or(Value::new_none(), |c| heap.alloc(c.to_string()))),
-        ("headers", heap.alloc(AllocDict(headers))),
-        ("body", body),
+        ("method", heap.alloc(r.method().as_str())),
+        ("url", heap.alloc(r.uri().to_string())),
+        ("target", ext.get::<RequestTarget>().map_or(Value::new_none(), |t| heap.alloc(t.0.as_str()))),
+        ("connect_ip", ext.get::<ConnectIp>().map_or(Value::new_none(), |c| heap.alloc(c.to_string()))),
+        ("headers", headers_to_value(heap, r.headers())),
+        ("body", bytes_to_value(heap, r.body())),
     ]))
 }
 
 fn response_to_value<'v>(heap: Heap<'v>, r: &Response) -> Value<'v> {
-    let headers: Vec<(String, Value<'v>)> =
-        r.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), heap.alloc(v.as_str()))).collect();
     heap.alloc(AllocDict([
-        ("status", heap.alloc(r.status as i32)),
-        ("reason", heap.alloc(r.reason.as_str())),
-        ("version", heap.alloc(r.version.as_str())),
-        ("headers", heap.alloc(AllocDict(headers))),
-        ("body", heap.alloc(String::from_utf8_lossy(&r.body).as_ref())),
-        ("body_bytes", heap.alloc(r.body.clone())),
+        ("status", heap.alloc(r.status().as_u16() as i32)),
+        ("reason", heap.alloc(client::reason(r))),
+        ("version", heap.alloc(format!("{:?}", r.version()))),
+        ("headers", headers_to_value(heap, r.headers())),
+        ("body", heap.alloc(String::from_utf8_lossy(r.body()).as_ref())),
+        ("body_bytes", heap.alloc(r.body().to_vec())),
     ]))
 }
 
@@ -384,29 +399,32 @@ fn value_to_header(v: Value) -> Result<Header> {
 
 fn value_to_request(v: Value) -> Result<Request> {
     let d = DictRef::from_value(v).context("`request` must be a dict")?;
-    let method = value_to_string(dict_get(&d, "method", "request")?);
-    validate_method(&method)?;
-    let url = parse_url(&value_to_string(dict_get(&d, "url", "request")?))?;
-    let target = match d.get_str("target") {
-        Some(t) if !t.is_none() => Some(value_to_string(t)),
-        _ => None,
-    };
-    let connect_ip = match d.get_str("connect_ip") {
-        Some(c) if !c.is_none() => Some(value_to_string(c).parse().context("request[\"connect_ip\"]")?),
-        _ => None,
-    };
-    let hv = dict_get(&d, "headers", "request")?;
-    let hd = DictRef::from_value(hv).context("request[\"headers\"] must be a dict")?;
-    let mut headers = Vec::new();
+    let method = client::parse_method(&value_to_string(dict_get(&d, "method", "request")?))?;
+    let uri = client::parse_uri(&value_to_string(dict_get(&d, "url", "request")?))?;
+    let body = value_to_bytes(d.get_str("body").unwrap_or(Value::new_none())).context("request[\"body\"]")?;
+    let mut req = http::Request::builder().method(method).uri(uri).body(Bytes::from(body))?;
+
+    let hd = DictRef::from_value(dict_get(&d, "headers", "request")?).context("request[\"headers\"] must be a dict")?;
+    let headers = req.headers_mut();
     for (k, v) in hd.iter() {
-        let name = value_to_string(k);
-        match ListRef::from_value(v) {
-            Some(list) => headers.extend(list.iter().map(|x| (name.clone(), value_to_string(x)))),
-            None => headers.push((name, value_to_string(v))),
+        let key = value_to_string(k);
+        let name = client::header_name(&key)?;
+        let values: Vec<Value> = match ListRef::from_value(v) {
+            Some(list) => list.iter().collect(),
+            None => vec![v],
+        };
+        for x in values {
+            headers.append(name.clone(), client::header_value(&key, &value_to_string(x))?);
         }
     }
-    let body = value_to_bytes(d.get_str("body").unwrap_or(Value::new_none())).context("request[\"body\"]")?;
-    Ok(Request { method, url, target, headers, body, connect_ip })
+    if let Some(t) = d.get_str("target").filter(|t| !t.is_none()) {
+        req.extensions_mut().insert(RequestTarget(value_to_string(t)));
+    }
+    if let Some(c) = d.get_str("connect_ip").filter(|c| !c.is_none()) {
+        let c: ConnectIp = value_to_string(c).parse().context("request[\"connect_ip\"]")?;
+        req.extensions_mut().insert(c);
+    }
+    Ok(req)
 }
 
 fn star_err(e: starlark::Error) -> anyhow::Error {
@@ -488,14 +506,11 @@ mod tests {
             tlvs: vec![],
             crc32c: false,
         };
-        let r = Request {
-            method: "GET".into(),
-            url: parse_url("example.com").unwrap(),
-            target: None,
-            headers: vec![("Accept".into(), "text/plain".into())],
-            body: vec![],
-            connect_ip: None,
-        };
+        let r = http::Request::builder()
+            .uri(client::parse_uri("example.com").unwrap())
+            .header("Accept", "text/plain")
+            .body(Bytes::new())
+            .unwrap();
         (h, r)
     }
 
@@ -537,15 +552,15 @@ set_json({"ip": ppv2["src_ip"], "n": int(n)})
         assert_eq!(h.tlvs[0], Tlv { kind: 0xE0, value: b"tenant-5".to_vec() });
         assert_eq!(h.tlvs[1], Tlv { kind: 2, value: b"example.com".to_vec() });
         assert_eq!(h.tlvs[2].value, vec![0, 0, 0, 7, 1, 2]);
-        assert_eq!(r.method, "PURGE");
-        assert_eq!(r.target.as_deref(), Some("*"));
-        assert_eq!(r.connect_ip.unwrap().to_string(), "[2001:db8::7]:8443");
-        assert!(r.headers.contains(&("X-Client".into(), "10.0.0.5".into())));
-        assert!(r.headers.contains(&("accept".into(), "application/json".into())));
-        assert!(!r.headers.iter().any(|(k, _)| k == "Accept"));
-        assert_eq!(r.headers.iter().filter(|(k, _)| k == "X-Multi").count(), 2);
-        assert!(r.headers.contains(&("Content-Type".into(), "application/json".into())));
-        assert_eq!(r.body, br#"{"ip":"10.0.0.5","n":5}"#);
+        assert_eq!(r.method(), "PURGE");
+        assert_eq!(r.extensions().get::<RequestTarget>(), Some(&RequestTarget("*".into())));
+        assert_eq!(r.extensions().get::<ConnectIp>().unwrap().to_string(), "[2001:db8::7]:8443");
+        let h = r.headers();
+        assert_eq!(h["x-client"], "10.0.0.5");
+        assert_eq!(h.get_all("accept").iter().collect::<Vec<_>>(), ["application/json"]);
+        assert_eq!(h.get_all("x-multi").iter().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(h["content-type"], "application/json");
+        assert_eq!(r.body().as_ref(), br#"{"ip":"10.0.0.5","n":5}"#);
     }
 
     #[test]
@@ -569,8 +584,8 @@ msg = f"ip={ppv2['src_ip']}"
         assert!(h.src_ip.to_string().starts_with("10.9.0."));
         assert_eq!(h.src_port, 1234);
         assert!(h.crc32c);
-        assert_eq!(r.body, b"a=1+2&b=x%26y");
-        assert_eq!(r.method, "POST"); // set_body upgrades GET
+        assert_eq!(r.body().as_ref(), b"a=1+2&b=x%26y");
+        assert_eq!(r.method(), "POST"); // set_body upgrades GET
     }
 
     #[test]
@@ -581,6 +596,10 @@ msg = f"ip={ppv2['src_ip']}"
         assert!(e.contains("method"), "{e}");
         let e = exec(r#"set_connect_ip("example.com")"#, &[]).unwrap_err().to_string();
         assert!(e.contains("connect_ip"), "{e}");
+        let e = exec(r#"set_header("bad name", "x")"#, &[]).unwrap_err().to_string();
+        assert!(e.contains("header name"), "{e}");
+        let (_, r) = exec(r#"remove_header("accept")"#, &[]).unwrap();
+        assert!(!r.headers().contains_key("accept"));
         let e = exec("x = ", &[]).unwrap_err().to_string();
         assert!(e.contains("t.star"), "{e}");
     }
