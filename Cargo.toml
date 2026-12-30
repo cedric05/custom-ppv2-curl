@@ -1,0 +1,33 @@
+[package]
+name = "custom-ppv2-curl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+rand = "0.10.5"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+rustls-platform-verifier = "0.7.1"
+serde_json = "1.0.157"
+starlark = "0.14.3"
+url = "2.5.9"
+webpki-root-certs = { version = "1.0.12", optional = true }
+
+[features]
+default = []
+# Also trust Mozilla's bundled root set in addition to the OS store.
+# Useful for static musl binaries running in minimal containers (scratch/distroless)
+# that ship no /etc/ssl certificates.
+bundled-roots = ["dep:webpki-root-certs"]
+
+[[bin]]
+name = "ppcurl"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
